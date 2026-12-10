@@ -1,181 +1,234 @@
-# Builds the Mavori desktop app and publishes a draft release here.
-#
-# This workflow lives in the PUBLIC releases repository rather than beside the
-# code, for two reasons:
-#
-#   * Actions minutes are free on public repositories and metered on private
-#     ones — and macOS bills at a 10x multiplier, which is most of a desktop
-#     release. Running here costs nothing against the private allowance.
-#   * GITHUB_TOKEN already has write access to this repository, so publishing
-#     the release needs no extra credential. Only reading the source does.
-#
-# The source repository stays private and is checked out with a read-only
-# token. Build logs on a public repository are public: nothing here prints
-# source, and the config it does print (Supabase URL, API origin) is the same
-# config every browser already receives from app.mavori.ai.
-#
-# Secrets:
-#   SOURCE_REPO_TOKEN               read-only contents on Anyrainel/WSPal
-#   APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID
-#   CSC_LINK, CSC_KEY_PASSWORD      base64 Developer ID .p12, and its password
-#
-# Windows ships unsigned — no Authenticode certificate — so SmartScreen warns
-# on download until the binary earns reputation.
-
 name: Build desktop release
 
 on:
   workflow_dispatch:
     inputs:
+      source_commit:
+        description: Qualified WSPal main commit (full SHA)
+        type: string
+        required: true
       release_notes:
         description: User-facing changes, update directions, and download/help/support links (Markdown)
         type: string
         required: true
-      platforms:
-        description: Which platforms to build
-        type: choice
-        options: [windows, macos, linux, both, all]
-        # All supported installers are required by the release finalizer.
-        default: all
-        required: true
-      ref:
-        description: Ref of Anyrainel/WSPal to build
-        default: main
-        required: true
 
-# Only people with write access can dispatch, and there is no trigger a fork
-# can reach, so the source token is never exposed to an outside contributor.
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: desktop-release-draft
+  cancel-in-progress: false
 
 jobs:
-  build:
-    strategy:
-      # One platform failing should not throw away a good build of the other:
-      # electron-builder appends to the same draft, and a rerun fills the gap.
-      fail-fast: false
-      matrix:
-        os: >-
-          ${{ fromJSON(inputs.platforms == 'all' && '["macos-26","windows-latest","ubuntu-latest"]'
-              || inputs.platforms == 'linux' && '["ubuntu-latest"]'
-              || inputs.platforms == 'both' && '["macos-26","windows-latest"]'
-              || inputs.platforms == 'macos' && '["macos-26"]'
-              || '["windows-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.os == 'macos-26' && 'macOS' || matrix.os == 'ubuntu-latest' && 'Linux' || 'Windows' }}
+  renderer:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.value }}
+      version: ${{ steps.acceptance.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: release-automation
-
-      - name: Validate user-facing release notes
-        env:
-          RELEASE_NOTES: ${{ inputs.release_notes }}
-        run: |
-          node --test release-automation/scripts/release-notes.test.mjs
-          node release-automation/scripts/release-notes.mjs
+          persist-credentials: false
 
       - uses: actions/checkout@v4
         with:
           repository: Anyrainel/WSPal
-          ref: ${{ inputs.ref }}
+          ref: main
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
+
+      - name: Verify source and release notes
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          node --test release-automation/scripts/*.test.mjs
+          node release-automation/scripts/release-notes.mjs
 
       - uses: pnpm/action-setup@v4
 
+      - run: pnpm install --frozen-lockfile
+
+      - name: Stage the production renderer
+        env:
+          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
+        run: pnpm build:desktop-renderer
+
+      - name: Verify the release receipt
+        id: acceptance
+        env:
+          RENDERER_RELEASE_RECEIPT: ${{ secrets.RENDERER_RELEASE_RECEIPT }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: node release-automation/scripts/desktop-receipt.mjs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: accepted-renderer
+          path: apps/desktop/renderer/
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: renderer
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+            installer: Mavori_Installer_Windows_x64.exe
+            updater: latest.yml
+          - os: macos-26
+            name: macOS
+            installer: Mavori_Installer_macOS_arm64.dmg
+            updater: latest-mac.yml
+          - os: ubuntu-latest
+            name: Linux
+            installer: Mavori_Linux_x64.AppImage
+            updater: latest-linux.yml
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: release-automation
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Anyrainel/WSPal
+          ref: ${{ inputs.source_commit }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: accepted-renderer
+          path: apps/desktop/renderer/
+
+      - name: Verify the signed release inputs
+        env:
+          RENDERER_RELEASE_RECEIPT: ${{ secrets.RENDERER_RELEASE_RECEIPT }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: node release-automation/scripts/desktop-receipt.mjs
+
       - name: Verify the macOS icon compiler
-        if: matrix.os == 'macos-26'
+        if: runner.os == 'macOS'
         shell: bash
         run: |
-          xcodebuild -version
           xcode_major=$(xcodebuild -version | awk '/^Xcode / { split($2, version, "."); print version[1] }')
           if [ "$xcode_major" -lt 26 ]; then
             echo "The desktop .icon asset requires Xcode 26 or newer." >&2
             exit 1
           fi
 
-      - name: Cache the pnpm store
-        uses: actions/cache@v4
-        with:
-          path: ~/.pnpm-store
-          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: pnpm-${{ runner.os }}-
-
-      # The desktop app and everything it imports; the mobile-only native
-      # toolchain is not needed to export the web bundle.
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      - name: Export the client into the shell
-        run: pnpm build:desktop-renderer
+      - run: pnpm install --frozen-lockfile
 
       - name: Verify the shell
         run: pnpm --filter @wspal/desktop test
 
-      - name: Read the version being released
-        id: version
-        shell: bash
-        run: |
-          version=$(node -p "require('./apps/desktop/package.json').version")
-          echo "value=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Build, sign, and publish a draft release
-        working-directory: apps/desktop
+      - name: Build and sign the installer
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BUILD_OS: ${{ matrix.os }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          CSC_LINK: ${{ matrix.os == 'macos-26' && secrets.CSC_LINK || '' }}
-          CSC_KEY_PASSWORD: ${{ matrix.os == 'macos-26' && secrets.CSC_KEY_PASSWORD || '' }}
-        # Notarization is a request to Apple that needs credentials; asking
-        # without them fails the build outright rather than degrading.
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+          CSC_LINK: ${{ runner.os == 'macOS' && secrets.CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ runner.os == 'macOS' && secrets.CSC_KEY_PASSWORD || '' }}
+          WIN_CSC_LINK: ${{ runner.os == 'Windows' && secrets.WIN_CSC_LINK || '' }}
+          WIN_CSC_KEY_PASSWORD: ${{ runner.os == 'Windows' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
         run: |
-          if [ "$BUILD_OS" = "macos-26" ]; then
-            if [ -z "$CSC_LINK" ] || [ -z "$APPLE_ID" ] || [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ] || [ -z "$APPLE_TEAM_ID" ]; then
-              echo "macOS requires Developer ID signing and notarization credentials." >&2
-              exit 1
-            fi
-            pnpm build --publish always
-          else
-            echo "Building $BUILD_OS without Apple notarization."
-            pnpm build --publish always -c.mac.notarize=false
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            : "${CSC_LINK:?Developer ID signing is required}"
+            : "${APPLE_ID:?Apple notarization is required}"
+            : "${APPLE_APP_SPECIFIC_PASSWORD:?Apple notarization is required}"
+            : "${APPLE_TEAM_ID:?Apple notarization is required}"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            : "${WIN_CSC_LINK:?Windows Authenticode signing is required}"
           fi
+          pnpm --filter @wspal/desktop build --publish never
 
-      # asar packing, the custom scheme's registration and the bundle's
-      # root-absolute asset paths only meet each other inside a real package.
-      # A build that white-screens passes every other gate in the repo.
+      - name: Verify the Windows installer signature
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          INSTALLER: ${{ matrix.installer }}
+        run: |
+          $installer = Join-Path 'apps/desktop/release' $env:INSTALLER
+          if ((Get-AuthenticodeSignature -LiteralPath $installer).Status -ne 'Valid') {
+            throw 'The Windows installer must have a valid Authenticode signature.'
+          }
+
+      - name: Verify Developer ID and notarization
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app=$(find apps/desktop/release -maxdepth 3 -name Mavori.app -print -quit)
+          test -n "$app"
+          codesign --verify --deep --strict "$app"
+          xcrun stapler validate "$app"
+
       - name: Boot the packaged app
-        if: matrix.os != 'ubuntu-latest'
+        if: runner.os != 'Linux'
         run: pnpm --filter @wspal/desktop smoke:packaged
 
       - name: Boot the Linux packaged app
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
           sudo chown root:root apps/desktop/release/linux-unpacked/chrome-sandbox
           sudo chmod 4755 apps/desktop/release/linux-unpacked/chrome-sandbox
           xvfb-run --auto-servernum pnpm --filter @wspal/desktop smoke:packaged
 
-  release-notes:
-    needs: build
-    if: needs.build.result == 'success'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.name }}
+          path: |
+            apps/desktop/release/${{ matrix.installer }}
+            apps/desktop/release/${{ matrix.updater }}
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/Mavori_macOS_arm64.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  draft:
+    needs: [renderer, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Write user-facing draft notes
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: installers
+
+      - name: Create the verified draft
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: v${{ needs.build.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.renderer.outputs.version }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
+          set -euo pipefail
+          for asset in Mavori_Installer_Windows_x64.exe Mavori_Installer_macOS_arm64.dmg \
+              Mavori_Linux_x64.AppImage Mavori_macOS_arm64.zip latest.yml latest-mac.yml latest-linux.yml; do
+            test -s "installers/$asset"
+          done
           node scripts/release-notes.mjs notes.md
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          gh release create "v$VERSION" installers/* --repo "$GITHUB_REPOSITORY" \
+            --draft --target "$GITHUB_SHA" --title "Mavori $VERSION" --notes-file notes.md
